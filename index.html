@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HEMS – Quản lý năng lượng nhà</title>
+  <link rel="stylesheet" href="css/style.css">
+  <script src="config.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/mqtt@5/dist/mqtt.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.umd.min.js"></script>
+</head>
+<body>
+
+<!-- ================= Đăng nhập ================= -->
+<section id="login" class="login hidden">
+  <form id="loginForm" class="login-box">
+    <div class="brand"><span class="dot"></span>HEMS</div>
+    <h1>Đăng nhập</h1>
+    <p class="muted">Hệ thống quản lý năng lượng nhà – Nhóm 7</p>
+    <label>Email<input id="email" type="email" autocomplete="username" required></label>
+    <label>Mật khẩu<input id="password" type="password" autocomplete="current-password" required></label>
+    <button type="submit" class="btn primary wide">Đăng nhập</button>
+    <p id="loginErr" class="err"></p>
+    <p class="muted small">Chỉ tài khoản được nhóm tạo sẵn mới đăng nhập được.</p>
+  </form>
+</section>
+
+<!-- ================= Trang chính ================= -->
+<main id="app" class="hidden">
+  <header class="top">
+    <div class="brand"><span class="dot"></span>HEMS</div>
+    <div class="conn">
+      <span id="pillMqtt" class="pill">MQTT: đang nối…</span>
+      <span id="pillEsp" class="pill">ESP32: ?</span>
+    </div>
+    <div class="user">
+      <span id="userEmail" class="muted small"></span>
+      <button id="btnLogout" class="btn ghost">Đăng xuất</button>
+    </div>
+  </header>
+
+  <div id="banner" class="banner hidden"></div>
+
+  <div class="grid">
+    <!-- Đo điện -->
+    <section class="card span2">
+      <h2>Đo điện trực tiếp <span id="energyAge" class="muted small"></span></h2>
+      <div class="metrics">
+        <div class="metric"><span class="label">Điện áp</span><span class="val" id="mV">–</span><span class="unit">V</span></div>
+        <div class="metric"><span class="label">Dòng điện</span><span class="val" id="mI">–</span><span class="unit">A</span></div>
+        <div class="metric big"><span class="label">Công suất</span><span class="val" id="mP">–</span><span class="unit">W</span></div>
+        <div class="metric"><span class="label">Điện năng (PZEM)</span><span class="val" id="mE">–</span><span class="unit">kWh</span></div>
+        <div class="metric"><span class="label">Hệ số công suất</span><span class="val" id="mPF">–</span><span class="unit"></span></div>
+        <div class="metric"><span class="label">Tần số</span><span class="val" id="mF">–</span><span class="unit">Hz</span></div>
+      </div>
+    </section>
+
+    <!-- Tiền điện -->
+    <section class="card">
+      <h2>Tiền điện tháng này</h2>
+      <div class="money">
+        <div><span class="label">Hôm nay</span><b id="todayKwh">–</b></div>
+        <div><span class="label">Từ đầu tháng</span><b id="monthKwh">–</b><span id="monthVnd" class="muted"></span></div>
+        <div class="forecast"><span class="label">Dự báo cả tháng</span><b id="fcVnd">–</b><span id="fcKwh" class="muted"></span></div>
+      </div>
+      <p class="muted small">Giá 5 bậc sinh hoạt, đã gồm VAT 8%. Dự báo = trung bình mỗi ngày × số ngày của tháng.</p>
+    </section>
+
+    <!-- Điều khiển -->
+    <section class="card">
+      <h2>Điều khiển tải</h2>
+      <div id="loads" class="loads"></div>
+      <div class="seg-row">
+        <span class="label">Chế độ đèn</span>
+        <div class="seg" id="segMode">
+          <button data-v="AUTO">Tự động</button><button data-v="MANUAL">Thủ công</button>
+        </div>
+      </div>
+      <div class="seg-row">
+        <span class="label">An ninh</span>
+        <div class="seg" id="segPresence">
+          <button data-v="HOME">Ở nhà</button><button data-v="AWAY">Vắng nhà</button>
+        </div>
+      </div>
+      <div id="protectBox" class="protect hidden">
+        <b>Đang bảo vệ:</b> <span id="protectReason"></span>
+        <button id="btnResetProtect" class="btn danger">Khôi phục</button>
+      </div>
+      <p id="shedInfo" class="muted small"></p>
+    </section>
+
+    <!-- Cảm biến -->
+    <section class="card">
+      <h2>Cảm biến</h2>
+      <div class="sensors">
+        <div><span class="label">Độ sáng</span><b id="sLight">–</b>
+          <div class="bar"><div id="sLightBar"></div></div></div>
+        <div><span class="label">Trời</span><b id="sDark">–</b></div>
+        <div><span class="label">Chuyển động</span><b id="sMotion">–</b></div>
+        <div><span class="label">Không có người</span><b id="sIdle">–</b></div>
+      </div>
+      <p id="pirWarm" class="muted small hidden">PIR đang khởi động (khoảng 1 phút)…</p>
+    </section>
+
+    <!-- Cảnh báo -->
+    <section class="card">
+      <h2>Cảnh báo gần đây</h2>
+      <ul id="alerts" class="list"></ul>
+    </section>
+
+    <!-- Biểu đồ -->
+    <section class="card full">
+      <div class="card-head">
+        <h2>Biểu đồ</h2>
+        <div class="seg small" id="segChart">
+          <button data-v="power" class="on">Công suất 24 giờ</button><button data-v="daily">kWh 30 ngày</button>
+        </div>
+      </div>
+      <div class="chart-wrap"><canvas id="chart"></canvas></div>
+      <p id="chartEmpty" class="muted small hidden">Chưa có dữ liệu lịch sử. ESP32 gửi lịch sử 5 phút một lần khi PZEM có điện 220V.</p>
+    </section>
+
+    <!-- Thẻ RFID -->
+    <section class="card">
+      <h2>Thẻ RFID</h2>
+      <p class="muted small">Quẹt thẻ hợp lệ để đổi Ở nhà ↔ Vắng nhà.</p>
+      <ul id="cards" class="list"></ul>
+      <p id="cardInfo" class="muted small"></p>
+      <div class="row">
+        <button id="btnCardAdd" class="btn primary">Thêm thẻ mới</button>
+        <button id="btnCardClear" class="btn ghost">Xóa tất cả</button>
+      </div>
+      <p id="enrollMsg" class="enroll hidden">Đang chờ quẹt thẻ mới (30 giây)… <button id="btnCardCancel" class="btn ghost small">Hủy</button></p>
+      <p id="lastSwipe" class="muted small"></p>
+    </section>
+
+    <!-- Cấu hình -->
+    <section class="card">
+      <h2>Cấu hình bảo vệ</h2>
+      <form id="cfgForm" class="cfg">
+        <label>Công suất tối đa (W)<input name="power_limit" type="number" min="50" max="5000" step="10"></label>
+        <label>Dòng tối đa (A)<input name="imax" type="number" min="0.5" max="20" step="0.1"></label>
+        <label>Điện áp thấp nhất (V)<input name="vmin" type="number" min="150" max="220" step="1"></label>
+        <label>Điện áp cao nhất (V)<input name="vmax" type="number" min="220" max="270" step="1"></label>
+        <label>Giữ vượt ngưỡng (giây)<input name="hold_s" type="number" min="1" max="120" step="1"></label>
+        <label>Ngưỡng trời tối (%)<input name="light_thr" type="number" min="1" max="99" step="1"></label>
+        <label>Tắt đèn khi không có người (giây)<input name="light_timeout_s" type="number" min="5" max="3600" step="5"></label>
+        <button class="btn primary wide" type="submit">Gửi cấu hình</button>
+        <p id="cfgMsg" class="muted small"></p>
+      </form>
+    </section>
+
+    <!-- Thiết bị -->
+    <section class="card">
+      <h2>Thiết bị và cập nhật</h2>
+      <dl class="kv">
+        <dt>Firmware</dt><dd id="dFw">–</dd>
+        <dt>Sóng Wi-Fi</dt><dd id="dRssi">–</dd>
+        <dt>RAM trống</dt><dd id="dHeap">–</dd>
+        <dt>Đã chạy</dt><dd id="dUptime">–</dd>
+        <dt>Lịch sử chờ gửi</dt><dd id="dBacklog">–</dd>
+        <dt>Database thấy lần cuối</dt><dd id="dSeen">–</dd>
+      </dl>
+      <div class="row">
+        <button id="btnBuzz" class="btn ghost">Thử còi</button>
+        <button id="btnSync" class="btn ghost">Đồng bộ lại</button>
+      </div>
+      <form id="otaForm" class="ota">
+        <label>Cập nhật qua mạng (OTA) – tên file trong kho <code>firmware</code>
+          <input id="otaFile" placeholder="hems_5.0.1.bin" required pattern="[A-Za-z0-9._\-]+\.bin"></label>
+        <button class="btn primary" type="submit">Cập nhật</button>
+      </form>
+      <div id="otaBox" class="hidden">
+        <div class="bar"><div id="otaBar"></div></div>
+        <p id="otaMsg" class="muted small"></p>
+      </div>
+    </section>
+  </div>
+
+  <footer class="muted small">HEMS · ESP32 + EMQX Cloud + Supabase · Nhóm 7 – HCMUTE</footer>
+</main>
+
+<div id="toast" class="toast"></div>
+<script src="js/app.js"></script>
+</body>
+</html>
