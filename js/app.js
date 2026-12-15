@@ -101,6 +101,7 @@
 
   // ================= MQTT =================
   async function connectMqtt() {
+    // Mat khau MQTT cua web nam trong database, chi nguoi da dang nhap doc duoc
     const { data, error } = await sb.from("web_settings").select("key,value");
     if (error || !data) { banner("Không đọc được cài đặt MQTT từ database (bảng web_settings)."); return; }
     const s = Object.fromEntries(data.map((r) => [r.key, r.value]));
@@ -266,6 +267,11 @@
     $("protectReason").textContent = d.reason || "";
     $("shedInfo").textContent = d.shed ? "Đã cắt bớt tải do quá công suất: " + d.shed : "";
     if (d.fw) $("dFw").textContent = d.fw;
+    if (st.otaWaiting && d.fw) {
+      st.otaWaiting = false;
+      $("otaMsg").textContent = d.fw !== st.otaFrom ? `Đã lên phiên bản ${d.fw}.` : `ESP32 đã khởi động lại nhưng vẫn báo ${d.fw}. Đã tăng FW_VERSION trước khi xuất file chưa?`;
+      toast("ESP32 đang chạy firmware " + d.fw);
+    }
     if (d.rssi !== undefined) $("dRssi").textContent = `${d.rssi} dBm (${d.rssi > -60 ? "tốt" : d.rssi > -75 ? "được" : "yếu"})`;
     if (d.heap !== undefined) $("dHeap").textContent = nf(0).format(d.heap / 1024) + " KB";
     if (d.uptime_s !== undefined) $("dUptime").textContent = fmtDur(d.uptime_s);
@@ -375,22 +381,79 @@
   });
 
   // ================= OTA =================
+  // Web tu lam tat ca, khong can Edge Function:
+  //  1. Xin link tai tam 10 phut tu kho "firmware" (private) - chi nguoi da dang nhap duoc phep
+  //  2. Tai file ve trinh duyet, tinh MD5 + kich thuoc
+  //  3. Gui "OTA:<link>|<md5>" vao hems/cmd (KHONG retain)
+  // ESP32 tu kiem tra: link phai thuoc kho firmware cua project nay va MD5 phai khop.
+  const APP_PARTITION_MAX = 1966080;           // Minimal SPIFFS: 1,9 MB cho moi vung chuong trinh
+
+  // MD5 cho ArrayBuffer (trinh duyet khong co san MD5 trong crypto.subtle)
+  function md5(buf) {
+    const K = new Uint32Array(64), S = [7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21];
+    for (let i = 0; i < 64; i++) K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) >>> 0;
+    const src = new Uint8Array(buf), n = src.length;
+    const total = (((n + 8) >>> 6) + 1) << 6;
+    const m = new Uint8Array(total);
+    m.set(src);
+    m[n] = 0x80;
+    const dv = new DataView(m.buffer);
+    dv.setUint32(total - 8, (n * 8) >>> 0, true);
+    dv.setUint32(total - 4, Math.floor(n / 536870912) >>> 0, true);
+    let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+    const M = new Uint32Array(16);
+    for (let off = 0; off < total; off += 64) {
+      for (let j = 0; j < 16; j++) M[j] = dv.getUint32(off + j * 4, true);
+      let A = a0, B = b0, C = c0, D = d0;
+      for (let i = 0; i < 64; i++) {
+        let F, g;
+        if (i < 16) { F = (B & C) | (~B & D); g = i; }
+        else if (i < 32) { F = (D & B) | (~D & C); g = (5 * i + 1) & 15; }
+        else if (i < 48) { F = B ^ C ^ D; g = (3 * i + 5) & 15; }
+        else { F = C ^ (B | ~D); g = (7 * i) & 15; }
+        F = (F + A + K[i] + M[g]) >>> 0;
+        A = D; D = C; C = B;
+        B = (B + ((F << S[i]) | (F >>> (32 - S[i])))) >>> 0;
+      }
+      a0 = (a0 + A) >>> 0; b0 = (b0 + B) >>> 0; c0 = (c0 + C) >>> 0; d0 = (d0 + D) >>> 0;
+    }
+    const out = new DataView(new ArrayBuffer(16));
+    [a0, b0, c0, d0].forEach((v, i) => out.setUint32(i * 4, v, true));
+    return Array.from(new Uint8Array(out.buffer), (x) => x.toString(16).padStart(2, "0")).join("");
+  }
+
   $("otaForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const file = $("otaFile").value.trim();
-    if (!confirm(`Cập nhật ESP32 bằng file ${file}?\nTrong lúc cập nhật, tải và cảm biến tạm dừng khoảng 1 phút.`)) return;
+    if (!st.mqtt || !st.mqtt.connected) { toast("Chưa kết nối MQTT"); return; }
+    if (!confirm(`Cập nhật ESP32 bằng file ${file}?\nTrong lúc cập nhật, tải và cảm biến tạm dừng khoảng 30 giây.`)) return;
     const btn = e.submitter;
     btn.disabled = true;
     $("otaBox").classList.remove("hidden");
     $("otaBar").style.width = "0%";
-    $("otaMsg").textContent = "Đang tạo link tải…";
-    const { data, error } = await sb.functions.invoke("ota-url", { body: { file } });
-    btn.disabled = false;
-    if (error || !data || !data.ok) {
-      $("otaMsg").textContent = "Lỗi: " + ((data && data.error) || (error && error.message) || "không rõ");
-      return;
+    try {
+      $("otaMsg").textContent = "Đang tạo link tải…";
+      const { data, error } = await sb.storage.from("firmware").createSignedUrl(file, 600);
+      if (error || !data) throw new Error(/not.?found/i.test(error && error.message) ? "Không có file " + file + " trong kho firmware" : (error && error.message) || "không tạo được link");
+      const url = data.signedUrl;
+
+      $("otaMsg").textContent = "Đang kiểm tra file…";
+      const r = await fetch(url);
+      if (!r.ok) throw new Error("Tải file lỗi HTTP " + r.status);
+      const buf = await r.arrayBuffer();
+      if (buf.byteLength < 100000) throw new Error("File quá nhỏ, không phải firmware");
+      if (buf.byteLength > APP_PARTITION_MAX) throw new Error("File lớn hơn vùng chương trình 1,9 MB");
+      if (new Uint8Array(buf)[0] !== 0xE9) throw new Error("File không phải firmware ESP32 (.bin xuất từ Arduino)");
+      const sum = md5(buf);
+
+      st.mqtt.publish("hems/cmd", `OTA:${url}|${sum}`, { qos: 0, retain: false });
+      st.otaFrom = st.status && st.status.fw;
+      $("otaMsg").textContent = `Đã gửi lệnh (${nf(0).format(buf.byteLength / 1024)} KB, MD5 ${sum.slice(0, 8)}…). Chờ ESP32 tải…`;
+    } catch (err) {
+      $("otaMsg").textContent = "Lỗi: " + err.message;
+    } finally {
+      btn.disabled = false;
     }
-    $("otaMsg").textContent = `Đã gửi lệnh (${nf(0).format(data.size / 1024)} KB). Chờ ESP32 tải…`;
   });
 
   function showOta(d) {
@@ -404,6 +467,7 @@
     } else if (d.state === "OK") {
       $("otaBar").style.width = "100%";
       $("otaMsg").textContent = "Xong, ESP32 đang khởi động lại. Phiên bản mới sẽ hiện sau khoảng 20 giây.";
+      st.otaWaiting = true;
     } else if (d.state === "FAIL") {
       $("otaMsg").textContent = "Cập nhật lỗi, ESP32 vẫn chạy bản cũ: " + d.detail;
     }
