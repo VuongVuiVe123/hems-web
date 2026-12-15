@@ -1,6 +1,6 @@
 # HEMS web – giai đoạn 5
 
-Trang điều khiển HEMS: đăng nhập Supabase, đo điện trực tiếp qua EMQX (MQTT over WebSocket), tiền điện và lịch sử từ Supabase.
+Trang điều khiển HEMS: đăng nhập Supabase, đo điện trực tiếp qua EMQX (MQTT over WebSocket), tiền điện và lịch sử từ Supabase, cập nhật firmware qua mạng (OTA).
 
 ## Cấu trúc
 
@@ -11,21 +11,23 @@ Trang điều khiển HEMS: đăng nhập Supabase, đo điện trực tiếp qu
 | `css/style.css` | Kiểu dáng, tự đổi nền tối theo máy |
 | `js/app.js` | Đăng nhập, MQTT, biểu đồ, thẻ RFID, cấu hình, OTA |
 
-## Cần có trước (bước 2 trong hướng dẫn)
+## Cần có trước
 
 - Đã chạy `hems_supabase_schema.sql`.
 - Bảng `web_settings`: `mqtt_url = wss://<Address EMQX>:8084/mqtt`, `mqtt_pass` = mật khẩu `hems-web`.
 - Đã tắt đăng ký và tạo tài khoản đăng nhập (Authentication → Users).
+- Đã chạy `hems_ota_policy.sql` (cho nút OTA).
 
 ## Đưa lên Render (Static Site)
 
-1. GitHub: tạo repo `hems-web` → Add file → Upload files → kéo **nội dung** thư mục này (để `index.html` nằm ngay gốc repo) → Commit.
-2. Render → New → **Static Site** → chọn repo.
-   - Build Command: để trống
-   - Publish Directory: `.`
-3. Deploy. Mở link `https://<ten>.onrender.com` và đăng nhập.
+1. GitHub: repo `hems-web` → Add file → Upload files → kéo **nội dung** thư mục này (để `index.html` nằm ngay gốc repo) → Commit.
+2. Render → New → **Static Site** → chọn repo. Build Command: để trống. Publish Directory: `.`
+3. Mỗi lần commit lên GitHub, Render tự cập nhật trang.
 
-## Ghi chú
+## Cập nhật firmware bằng nút OTA
 
-- Mật khẩu MQTT không nằm trong code: web đọc từ `web_settings` sau khi đăng nhập.
-- Nút OTA gọi Edge Function `ota-url` với `{ "file": "<ten file>.bin" }` (bước 4).
+1. Arduino IDE: tăng `FW_VERSION` trong `config.h` → Sketch → Export Compiled Binary.
+2. Đổi tên `build/esp32.esp32.esp32/hems_phase5.ino.bin` thành `hems_5.x.y.bin`, upload vào kho `firmware` (Supabase → Storage).
+3. Web → Thiết bị và cập nhật → gõ tên file → **Cập nhật**.
+
+Web tự xin link tải tạm 10 phút, tính MD5 và gửi lệnh (không retain). ESP32 chỉ nhận link của kho `firmware` thuộc project này.
